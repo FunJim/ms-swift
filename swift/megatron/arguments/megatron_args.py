@@ -605,6 +605,7 @@ class MegatronArguments(RLHFMegatronArgumentsMixin, MegatronTunerMixin):
     mcore_adapter: Optional[str] = None
     no_load_optim: bool = False
     no_load_rng: bool = False
+    ckpt_fully_parallel_load: bool = True
     finetune: bool = True
     perform_initialization: bool = False
     use_cpu_initialization: bool = False
@@ -854,7 +855,16 @@ class MegatronArguments(RLHFMegatronArgumentsMixin, MegatronTunerMixin):
                              '--recompute_granularity full (recommended, largest memory saving) or none, or '
                              'switch to tuner_type="full" to keep selective recomputation.')
 
+    def _check_checkpoint_load(self):
+        if not self.ckpt_fully_parallel_load and (not self.mcore_model or self.tuner_type != 'full'
+                                                  or self.mcore_adapter or self.mcore_ref_adapter or self.adapters
+                                                  or self.ref_adapters or self.use_megatron_fsdp or self.finetune
+                                                  or self.no_load_optim or self.no_load_rng):
+            raise ValueError('--ckpt_fully_parallel_load false requires a full-state Megatron DCP resume '
+                             'with --mcore_model, --finetune false, and no adapters or Megatron-FSDP.')
+
     def __post_init__(self):
+        self._check_checkpoint_load()
         self.mtp_num_layers = _normalize_mtp_num_layers(self.mtp_num_layers)
         if self.tuner_type != 'full':
             require_version('peft>=0.15', 'Please install peft>=0.15 to use LoRA in Megatron-SWIFT.')

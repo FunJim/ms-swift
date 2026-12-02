@@ -132,6 +132,7 @@ Megatron 训练（`megatron sft/pt/rlhf`）在 Swift 参数入口前置 Megatron
   - megatron-swift推荐直接加载和存储safetensors权重，参考[mcore-bridge文档](./Mcore-Bridge.md)。
   - `--model`与`--mcore_model`的区别：`--model/--adapters/--ref_model/--ref_adapters`后加safetensors权重目录，`--mcore_model/--mcore_adapter/--mcore_ref_model/--mcore_ref_adapter`后加mcore权重目录。
   - `--model/--adapters`不支持加载断点续训状态，因此若设置`--no_save_optim false`，将额外存储mcore权重格式用于断点续训，你需要使用`--mcore_model/--mcore_adapter`来加载断点续训的状态。例如：`--model <hf-model> --mcore_adapter <mcore-adapter-ckpt>`。（使用`--model/--adapters`断点续训也可以，只是不读取优化器状态。）
+- ckpt_fully_parallel_load: 是否在 DP×CP 组内分摊读取和交换 checkpoint 分片，默认为 True。设为 False 时，各 rank 直接读取所需分片，可减少交换所需显存，但可能增加共享存储的读量。False 目前只支持普通 Megatron DCP 的全状态续训（`--mcore_model`、`--finetune false`，源 checkpoint 保留 optimizer/RNG，TP/PP 一致），不支持 adapter、仅权重加载和 Megatron-FSDP。
 - 🔥no_load_optim: 不载入optimizer，默认为False。
   - 注意：断点续训时，设置`--no_load_optim false`读取优化器状态通常比`--no_load_optim true`不读取优化器状态消耗更大的显存资源。
 - 🔥no_load_rng: 不载入rng，默认为False。

@@ -36,6 +36,7 @@ class TestCheckpointLoadMemory(unittest.TestCase):
         self.generated_args = None
         self.generated_kwargs = None
         self.filtered_args = []
+        self.load_strategies = []
         self.args = SimpleNamespace(
             mcore_model='checkpoint',
             mcore_adapter='adapter',
@@ -134,9 +135,11 @@ class TestCheckpointLoadMemory(unittest.TestCase):
             'TorchDistLoadShardedStrategy':
             self._temporary,
             'FullyParallelLoadStrategyWrapper':
-            lambda strategy, group: strategy,
+            lambda strategy, group: SimpleNamespace(base_strategy=strategy, group=group),
             'mpu':
-            SimpleNamespace(get_data_parallel_group=lambda **kwargs: None, get_data_parallel_rank=lambda: 0),
+            SimpleNamespace(
+                get_data_parallel_group=lambda with_context_parallel: with_context_parallel,
+                get_data_parallel_rank=lambda: 0),
         }
         root = Path(__file__).resolve().parents[2]
         _load_functions(root / 'swift/utils/torch_utils.py', ('gc_collect', 'empty_cache'), self.namespace)
@@ -160,6 +163,7 @@ class TestCheckpointLoadMemory(unittest.TestCase):
 
     def _load(self, state, path, strategy=None):
         self.events.append(('load', path))
+        self.load_strategies.append(getattr(strategy, 'group', None))
         loaded = {
             'args': self.checkpoint_args,
             'optimizer': {
@@ -192,7 +196,7 @@ class TestCheckpointLoadMemory(unittest.TestCase):
     def _run_load(self, **kwargs):
         return self.namespace['load_mcore_checkpoint'](self.args, self.models, self.optimizer, self.scheduler, **kwargs)
 
-    def test_resume_releases_temporaries_after_optimizer_rng_and_barrier(self):
+    def _assert_full_state_resume(self):
         self.assertEqual(self._run_load(), 3)
         self.assertEqual(self.args.consumed_train_samples, 24)
         self.assertEqual(self.events, [
@@ -214,6 +218,22 @@ class TestCheckpointLoadMemory(unittest.TestCase):
         self.cuda.set_rng_state.assert_called_once_with('cuda')
         self.tracker.set_states.assert_called_once_with('tracker')
         self.assertEqual(self.gc_checks, 1)
+
+    def test_resume_releases_temporaries_after_optimizer_rng_and_barrier(self):
+        self._assert_full_state_resume()
+        self.assertEqual(self.load_strategies, [True])
+
+    def test_direct_resume_restores_full_state_without_wrapping_strategy(self):
+        self.args.ckpt_fully_parallel_load = False
+        self._assert_full_state_resume()
+        self.assertEqual(self.load_strategies, [None])
+
+    def test_direct_resume_rejects_checkpoint_without_rng(self):
+        self.args.ckpt_fully_parallel_load = False
+        self.checkpoint_args.no_save_rng = True
+        with self.assertRaisesRegex(ValueError, 'requires saved optimizer and RNG'):
+            self._run_load()
+        self.assertFalse(self.load_strategies)
 
     def test_model_only_resume_reloads_fp32_master_and_preserves_iteration(self):
         self.args.no_load_optim = self.args.no_load_rng = True

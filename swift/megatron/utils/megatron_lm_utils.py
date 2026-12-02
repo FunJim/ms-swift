@@ -497,6 +497,7 @@ def _load_mcore_checkpoint(args,
         # 'mcore_model', 'mcore_ref_model'
         peft_format = False
     load_dir = getattr(args, load_arg)
+    fully_parallel_load = load_arg != 'mcore_model' or getattr(args, 'ckpt_fully_parallel_load', True)
 
     no_load_optim = args.no_load_optim
     no_load_rng = args.no_load_rng
@@ -529,6 +530,10 @@ def _load_mcore_checkpoint(args,
         args.pipeline_model_parallel_size,
     )
     mismatch_msg = f'(TP, PP) mismatch after resume ({run_tp_pp} vs {ckpt_tp_pp} from checkpoint)'
+    if not fully_parallel_load and (ckpt_tp_pp != run_tp_pp or getattr(state_dict['args'], 'no_save_optim', False)
+                                    or getattr(state_dict['args'], 'no_save_rng', False)):
+        raise ValueError('--ckpt_fully_parallel_load false requires saved optimizer and RNG state and matching TP/PP.')
+
     # Determine if RNG state will be loaded
     if not finetune and not no_load_rng and not getattr(state_dict['args'], 'no_save_rng', False):
         if fsdp_dtensor:
@@ -583,9 +588,9 @@ def _load_mcore_checkpoint(args,
         state_dict = fsdp_checkpoint.load_checkpoint(args, sharded_state_dict, models[0], checkpoint_dir)
     else:
         load_strategy = TorchDistLoadShardedStrategy()
-
-        load_strategy = FullyParallelLoadStrategyWrapper(load_strategy,
-                                                         mpu.get_data_parallel_group(with_context_parallel=True))
+        if fully_parallel_load:
+            load_strategy = FullyParallelLoadStrategyWrapper(load_strategy,
+                                                             mpu.get_data_parallel_group(with_context_parallel=True))
         state_dict = dist_checkpointing.load(sharded_state_dict, checkpoint_dir, load_strategy)
 
     if finetune:
