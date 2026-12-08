@@ -19,12 +19,13 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.models.auto.tokenization_auto import get_tokenizer_config
 from transformers.utils.versions import require_version
 from types import MethodType
-from typing import Optional, Tuple, Type, Union
+from typing import Dict, Optional, Tuple, Type, Union
 
 from swift.sequence_parallel import sequence_parallel
 from swift.template import TemplateType
 from swift.utils import (Processor, get_cu_seqlens_from_position_ids, get_device_count, get_dist_setting, get_env_args,
-                         get_logger, is_deepspeed_enabled, is_dist, safe_snapshot_download, to_device)
+                         get_logger, get_nested_submodule, is_deepspeed_enabled, is_dist, safe_snapshot_download,
+                         to_device)
 from ..constant import LLMModelType, MLLMModelType, RMModelType
 from ..model_arch import ModelArch
 from ..model_meta import Model, ModelGroup, ModelMeta
@@ -51,7 +52,10 @@ def _try_import_flash_linear_attention_kernels() -> None:
     global causal_conv1d, chunk_gated_delta_rule
     if causal_conv1d is None:
         try:
-            from fla.modules.convolution import causal_conv1d as _causal_conv1d
+            try:
+                from fla.modules.causal_conv1d import causal_conv1d as _causal_conv1d
+            except ImportError:
+                from fla.modules.convolution import causal_conv1d as _causal_conv1d
             causal_conv1d = _causal_conv1d
         except Exception:
             pass
@@ -916,13 +920,14 @@ def _forward_qwen3_vl_or_qwen3_omni(
     if inputs_embeds is None:
         inputs_embeds = self.get_input_embeddings()(input_ids)
 
-    dtype = self.visual.dtype
+    visual = get_nested_submodule(self, 'visual')
+    dtype = visual.dtype
     if pixel_values is None and pixel_values_videos is None:  # plain-text
         images = [Image.new('RGB', (32, 32), (0, 0, 0))]
         media_inputs = processor.image_processor(images=images, return_tensors='pt')
         media_inputs = to_device(media_inputs, input_ids.device)
         pixel_values = media_inputs['pixel_values'].type(dtype)
-        visual_res = self.visual(pixel_values, grid_thw=media_inputs['image_grid_thw'])
+        visual_res = visual(pixel_values, grid_thw=media_inputs['image_grid_thw'])
         if hasattr(visual_res, 'pooler_output'):
             image_embeds = visual_res.pooler_output
             deepstack_visual_embeds = visual_res.deepstack_features
@@ -941,7 +946,7 @@ def _forward_qwen3_vl_or_qwen3_omni(
             pixel_values_mixed = torch.concat([pixel_values, pixel_values_videos], dim=0)
             grid_thw = torch.concat([image_grid_thw, video_grid_thw], dim=0)
         pixel_values_mixed = pixel_values_mixed.type(dtype)
-        visual_res = self.visual(pixel_values_mixed, grid_thw=grid_thw)
+        visual_res = visual(pixel_values_mixed, grid_thw=grid_thw)
         if hasattr(visual_res, 'pooler_output'):
             mixed_embeds = visual_res.pooler_output
             deepstack_visual_embeds = visual_res.deepstack_features
@@ -1026,13 +1031,38 @@ def _patch_qwen3_vl_vision_kwargs(visual):
     visual.forward = forward
 
 
+def _get_output_cache(outputs):
+    # transformers>=5.24 renames the output field `past_key_values` to `cache` (huggingface/transformers#50585).
+    cache = getattr(outputs, 'cache', None)
+    if cache is None:
+        cache = getattr(outputs, 'past_key_values', None)
+    return cache
+
+
+def _output_cache_kwarg(output_cls, cache):
+    if 'cache' in getattr(output_cls, '__dataclass_fields__', {}):
+        return {'cache': cache}
+    return {'past_key_values': cache}
+
+
+def _get_qwen3_vl_output_cls(is_moe: bool = False):
+    try:
+        if is_moe:
+            from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeModelOutputWithPast
+            return Qwen3VLMoeModelOutputWithPast
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModelOutputWithPast
+        return Qwen3VLModelOutputWithPast
+    except ImportError:
+        # transformers>=5.23 drops rope_deltas from ModelOutput (huggingface/transformers#50153).
+        from transformers.modeling_outputs import BaseModelOutputWithPast
+        return BaseModelOutputWithPast
+
+
 def _compat_qwen3_vl_mixed_data(model, processor, is_moe: bool = False):
     if hasattr(model, 'origin_forward'):
         return
-    from transformers.models.qwen3_vl.modeling_qwen3_vl import (Cache, Qwen3VLModelOutputWithPast, TransformersKwargs,
-                                                                Unpack)
-    from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeModelOutputWithPast
-    output_cls = Qwen3VLMoeModelOutputWithPast if is_moe else Qwen3VLModelOutputWithPast
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Cache, TransformersKwargs, Unpack
+    output_cls = _get_qwen3_vl_output_cls(is_moe)
 
     def forward(
         self,
@@ -1040,6 +1070,7 @@ def _compat_qwen3_vl_mixed_data(model, processor, is_moe: bool = False):
         attention_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
         past_key_values: Optional[Cache] = None,
+        cache: Optional[Cache] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
         pixel_values: Optional[torch.Tensor] = None,
         pixel_values_videos: Optional[torch.FloatTensor] = None,
@@ -1048,6 +1079,9 @@ def _compat_qwen3_vl_mixed_data(model, processor, is_moe: bool = False):
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Union[tuple, output_cls]:
+        # transformers>=5.24 renames `past_key_values` to `cache` (huggingface/transformers#50585).
+        if past_key_values is None:
+            past_key_values = cache
         if not is_deepspeed_enabled():
             return self.origin_forward(
                 input_ids=input_ids,
@@ -1107,11 +1141,11 @@ def _compat_qwen3_vl_mixed_data(model, processor, is_moe: bool = False):
             **kwargs,
         )
 
-        return output_cls(
-            last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
-            rope_deltas=self.rope_deltas,
-        )
+        output_kwargs = dict(
+            last_hidden_state=outputs.last_hidden_state, **_output_cache_kwarg(output_cls, _get_output_cache(outputs)))
+        if 'rope_deltas' in getattr(output_cls, '__dataclass_fields__', {}):
+            output_kwargs['rope_deltas'] = self.rope_deltas
+        return output_cls(**output_kwargs)
 
     model.origin_forward = model.forward
     model.forward = MethodType(forward, model)
@@ -1558,12 +1592,33 @@ def _patch_qwen3_5_keep_in_fp32_modules(model_cls: Type[PreTrainedModel], keep_i
                 delattr(model_cls, attr_name)
 
 
+def _disable_cudnn_sdpa_for_head_dim_256(config) -> None:
+    """Avoid NaN query gradients from the cuDNN SDPA backward on head_dim=256 attention.
+
+    These families use head_dim=256 in their full-attention layers. With an explicit mask and
+    short sequences, cuDNN's backward returns NaN in grad_q while the forward, grad_k and grad_v
+    stay finite, so the loss looks normal and training silently stops updating weights.
+    See https://github.com/pytorch/pytorch/issues/206817.
+
+    The flag must be process-wide rather than a scoped `sdpa_kernel`: gradient checkpointing
+    recomputes the forward during backward and selects the backend again outside that scope.
+    """
+    text_config = getattr(config, 'text_config', config)
+    if getattr(text_config, 'head_dim', None) != 256:
+        return
+    if torch.cuda.is_available() and torch.backends.cuda.cudnn_sdp_enabled():
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        logger.info('Disabled the cuDNN SDPA backend: its backward produces NaN query gradients '
+                    'for head_dim=256 attention with short sequences.')
+
+
 def _patch_qwen3_5_linear_attention_sequence_parallel() -> None:
     gated_delta_net_specs = []
     class_specs = (
         ('transformers.models.qwen3_5.modeling_qwen3_5', 'Qwen3_5GatedDeltaNet'),
         ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeGatedDeltaNet'),
         ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextGatedDeltaNet'),
+        ('transformers.models.qwen4_moe.modeling_qwen4_moe', 'Qwen4MoeTextGatedDeltaNet'),
     )
     for module_name, class_name in class_specs:
         try:
@@ -1636,6 +1691,7 @@ class Qwen3_5MoeLoader(Qwen3VLLoader):
         from transformers import Qwen3_5MoeForConditionalGeneration, Qwen3_5MoePreTrainedModel
         self.auto_model_cls = self.auto_model_cls or Qwen3_5MoeForConditionalGeneration
         _patch_qwen3_5_linear_attention_sequence_parallel()
+        _disable_cudnn_sdpa_for_head_dim_256(config)
         keep_in_fp32_modules = _get_qwen3_5_keep_in_fp32_modules(model_dir, config, model_kwargs)
         with _patch_qwen3_5_keep_in_fp32_modules(Qwen3_5MoePreTrainedModel, keep_in_fp32_modules):
             model = Qwen2VLLoader.get_model(self, model_dir, config, processor, model_kwargs)
@@ -1681,6 +1737,7 @@ class Qwen3_5Loader(Qwen3VLLoader):
         from transformers import Qwen3_5ForConditionalGeneration, Qwen3_5PreTrainedModel
         self.auto_model_cls = self.auto_model_cls or Qwen3_5ForConditionalGeneration
         _patch_qwen3_5_linear_attention_sequence_parallel()
+        _disable_cudnn_sdpa_for_head_dim_256(config)
         keep_in_fp32_modules = _get_qwen3_5_keep_in_fp32_modules(model_dir, config, model_kwargs)
         with _patch_qwen3_5_keep_in_fp32_modules(Qwen3_5PreTrainedModel, keep_in_fp32_modules):
             model = Qwen2VLLoader.get_model(self, model_dir, config, processor, model_kwargs)
@@ -1739,30 +1796,58 @@ register_model(
 
 
 class _HostEmbeddingProxy(nn.Module):
-    """Look up a host-resident embedding table without registering it as an nn.Parameter.
+    """Host-resident embedding table kept out of `nn.Parameter` so sharders never see it.
 
-    Qwen4Exp's n-gram PLE table is ~96GiB and must stay on CPU. If it remains a child
-    Parameter of Qwen4ExpTextDecoderLayer, FSDP2 will shard it and all-gather onto the accelerator.
+    Gathering into a pinned staging buffer lets the device copy run asynchronously.
     """
 
     def __init__(self, host_embedding: nn.Embedding):
         super().__init__()
         object.__setattr__(self, '_host_embedding', host_embedding)
+        object.__setattr__(self, '_staging', None)
 
     @property
     def weight(self):
         return self._host_embedding.weight
 
+    def _staging_buffer(self, n: int, use_event: bool):
+        table = self._host_embedding.weight
+        buffer, event = self._staging or (None, None)
+        if buffer is None or buffer.shape[0] < n:
+            if event is not None:
+                event.synchronize()  # an in-flight copy may still be reading the old buffer
+            buffer = torch.empty(n, table.shape[-1], dtype=table.dtype, pin_memory=torch.cuda.is_available())
+            event = torch.cuda.Event() if use_event and buffer.is_pinned() else None
+            object.__setattr__(self, '_staging', (buffer, event))
+        return buffer[:n], event
+
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        host = self._host_embedding
-        return host(input_ids.to(host.weight.device)).to(input_ids.device)
+        table = self._host_embedding.weight
+        if table.device.type != 'cpu':
+            return self._host_embedding(input_ids.to(table.device)).to(input_ids.device)
+        ids = input_ids.detach().to('cpu', copy=False)
+        # `torch.cuda.Event` only orders streams on CUDA devices.
+        buffer, event = self._staging_buffer(ids.numel(), use_event=input_ids.device.type == 'cuda')
+        if event is not None:
+            event.synchronize()  # the previous asynchronous copy must land before refilling
+        torch.index_select(table, 0, ids.reshape(-1).long(), out=buffer)
+        rows = buffer.to(input_ids.device, non_blocking=event is not None)
+        if event is not None:
+            event.record()
+        return rows.view(*input_ids.shape, table.shape[-1])
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        # The table is not a registered Parameter, so save/export paths would silently drop it.
+        weight = self._host_embedding.weight
+        destination[prefix + 'weight'] = weight if keep_vars else weight.detach()
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
                               error_msgs):
         # Full-model resume restores the unregistered table directly on CPU.
         key = prefix + 'weight'
         if key in state_dict:
-            self._host_embedding.load_state_dict({'weight': state_dict.pop(key)})
+            self._host_embedding.weight.copy_(state_dict.pop(key))
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys,
                                       error_msgs)
 
@@ -1775,14 +1860,6 @@ def _restore_qwen4_exp_ple_state_dict(model, state_dict):
             key = f'{name}.weight'.replace('_checkpoint_wrapped_module.', '')
             state_dict[key] = module.weight.detach()
     return state_dict
-
-
-def _qwen4_exp_ple_ngram_cache_path(model_dir: str) -> str:
-    import hashlib
-    from modelscope.hub.utils.utils import get_cache_dir
-
-    model_key = hashlib.sha256(os.path.realpath(model_dir).encode()).hexdigest()
-    return os.path.join(get_cache_dir(), 'ms_swift', 'ple', model_key, 'ple_ngram_embedding.safetensors')
 
 
 def _iter_qwen4_exp_ple_ngram_modules(model: PreTrainedModel):
@@ -1830,17 +1907,24 @@ def _qwen4_exp_single_ngram_module(model: PreTrainedModel):
     return pairs[0][1] if pairs else None
 
 
-def _read_qwen4_exp_ple_ngram_cache(cache_path: str, fingerprint: str, expected_weight: torch.Tensor) -> torch.Tensor:
+def _check_qwen4_exp_ple_ngram_cache(cache_path: str, fingerprint: str, expected_weight: torch.Tensor) -> None:
+    """Validate from the safetensors header alone; the payload is not read."""
     from safetensors import safe_open
 
     with safe_open(cache_path, framework='pt', device='cpu') as f:
-        metadata = f.metadata() or {}
-        if metadata.get('source_fingerprint') != fingerprint:
+        if (f.metadata() or {}).get('source_fingerprint') != fingerprint:
             raise ValueError('Qwen4Exp PLE cache does not match the source checkpoint.')
-        weight = f.get_tensor('weight')
-    if weight.shape != expected_weight.shape or weight.dtype != expected_weight.dtype:
+        weight_slice = f.get_slice('weight')
+        shape = tuple(weight_slice.get_shape())
+        dtype = weight_slice.get_dtype()
+    expected_dtype = {
+        torch.bfloat16: 'BF16',
+        torch.float16: 'F16',
+        torch.float32: 'F32',
+        torch.float64: 'F64',
+    }.get(expected_weight.dtype)
+    if shape != tuple(expected_weight.shape) or (expected_dtype is not None and dtype != expected_dtype):
         raise ValueError('Qwen4Exp PLE cache shape or dtype does not match the model.')
-    return weight
 
 
 def _export_qwen4_exp_ple_ngram_cache(model: PreTrainedModel, cache_path: str, model_dir: str) -> None:
@@ -1857,7 +1941,7 @@ def _export_qwen4_exp_ple_ngram_cache(model: PreTrainedModel, cache_path: str, m
     fingerprint = _qwen4_exp_ple_ngram_source_fingerprint(model_dir)
     if os.path.isfile(cache_path):
         try:
-            _read_qwen4_exp_ple_ngram_cache(cache_path, fingerprint, weight)
+            _check_qwen4_exp_ple_ngram_cache(cache_path, fingerprint, weight)
             return
         except (OSError, ValueError, SafetensorError) as exc:
             logger.warning(f'Rebuilding invalid Qwen4Exp PLE cache: {exc}')
@@ -1869,7 +1953,7 @@ def _export_qwen4_exp_ple_ngram_cache(model: PreTrainedModel, cache_path: str, m
         save_file({'weight': weight.detach().cpu().contiguous()},
                   tmp_path,
                   metadata={'source_fingerprint': fingerprint})
-        _read_qwen4_exp_ple_ngram_cache(tmp_path, fingerprint, weight)
+        _check_qwen4_exp_ple_ngram_cache(tmp_path, fingerprint, weight)
         os.replace(tmp_path, cache_path)
     finally:
         if os.path.exists(tmp_path):
@@ -1877,39 +1961,133 @@ def _export_qwen4_exp_ple_ngram_cache(model: PreTrainedModel, cache_path: str, m
     logger.info(f'Exported Qwen4Exp PLE n-gram cache to {cache_path}')
 
 
-def _load_qwen4_exp_ple_ngram_from_cache(model: PreTrainedModel, cache_path: str, model_dir: str) -> None:
+def _sync_qwen4_exp_ple_ngram_cache(model: PreTrainedModel, model_dir: str) -> None:
+    """Export the bf16 table once on rank 0, then load that cache on every rank."""
+    if not is_dist() or get_dist_setting()[2] <= 1:
+        return
+    if not _parse_qwen4_exp_ple_cpu_offload():
+        return  # the table stays on the accelerator; the cache would never be read
+    import hashlib
+    import torch.distributed as dist
+    from modelscope.hub.utils.utils import get_cache_dir
+    from safetensors import safe_open
+
+    model_key = hashlib.sha256(os.path.realpath(model_dir).encode()).hexdigest()
+    cache_path = os.path.join(get_cache_dir(), 'ms_swift', 'ple', model_key, 'ple_ngram_embedding.safetensors')
+    if get_dist_setting()[1] == 0:
+        _export_qwen4_exp_ple_ngram_cache(model, cache_path, model_dir)
+    dist.barrier()
+
     module = _qwen4_exp_single_ngram_module(model)
     if module is None:
         return
     fingerprint = _qwen4_exp_ple_ngram_source_fingerprint(model_dir)
-    weight = _read_qwen4_exp_ple_ngram_cache(cache_path, fingerprint, module.weight)
+    _check_qwen4_exp_ple_ngram_cache(cache_path, fingerprint, module.weight)
+    with safe_open(cache_path, framework='pt', device='cpu') as f:
+        weight = f.get_tensor('weight')
     module.weight = nn.Parameter(weight, requires_grad=module.weight.requires_grad)
     logger.info(f'Loaded Qwen4Exp PLE n-gram embedding from cache: {cache_path}')
 
 
+def _parse_qwen4_exp_ple_cpu_offload() -> bool:
+    """Offload the Engram/PLE table to host memory; on by default.
+
+    A host-resident table cannot receive gradients, so offloading freezes it -- including
+    under full fine-tuning. Set `NGRAM_EMBEDDING_CPU_OFFLOAD=0` to keep the table trainable.
+    """
+    if 'NGRAM_EMBEDDING_CPU_OFFLOAD' in os.environ:
+        return get_env_args('NGRAM_EMBEDDING_CPU_OFFLOAD', bool, True)
+    if 'PLE_CPU_OFFLOAD' in os.environ:
+        logger.warning_once('`PLE_CPU_OFFLOAD` is deprecated; use `NGRAM_EMBEDDING_CPU_OFFLOAD`.')
+        return get_env_args('PLE_CPU_OFFLOAD', bool, True)
+    return True
+
+
+def _build_qwen4_exp_ple_offload_device_map(model: nn.Module, target_device: str) -> Optional[Dict[str, str]]:
+    """Put the PLE table on CPU and every other weight on `target_device`.
+
+    The two sets must be exclusive and cover all tensors, or `dispatch_model` leaves
+    entries on `meta` or drags the table back to the accelerator.
+    """
+    ngram_ids = {id(mod) for _, mod in _iter_qwen4_exp_ple_ngram_modules(model)}
+    cpu_paths = {name for name, mod in model.named_modules() if id(mod) in ngram_ids}
+    if not cpu_paths:
+        return None
+    device_map: Dict[str, str] = {}
+
+    def _walk(module: nn.Module, prefix: str = '') -> None:
+        if prefix in cpu_paths:
+            device_map[prefix] = 'cpu'
+            return
+        # `prefix=''` always has descendants to inspect; a named one only when it is
+        # an ancestor of a CPU-placed table.
+        if prefix and not any(path.startswith(f'{prefix}.') for path in cpu_paths):
+            device_map[prefix] = target_device
+            return
+        for child_name, child in module.named_children():
+            _walk(child, f'{prefix}.{child_name}' if prefix else child_name)
+        for param_name, _ in module.named_parameters(recurse=False):
+            device_map[f'{prefix}.{param_name}' if prefix else param_name] = target_device
+        for buffer_name, _ in module.named_buffers(recurse=False):
+            device_map[f'{prefix}.{buffer_name}' if prefix else buffer_name] = target_device
+
+    _walk(model)
+    return device_map
+
+
 def _pin_qwen4_exp_ple_ngram_on_host(model: PreTrainedModel) -> None:
-    pinned = 0
+    """Move PLE tables to host memory so no sharder splits or all-gathers them.
+
+    On by default; `NGRAM_EMBEDDING_CPU_OFFLOAD=0` keeps the table on the accelerator.
+    """
+    offload = _parse_qwen4_exp_ple_cpu_offload()
+
+    pinned = kept = 0
     for ple, ngram_mod in _iter_qwen4_exp_ple_ngram_modules(model):
-        if ngram_mod.weight.requires_grad:
+        weight = ngram_mod.weight
+        if not offload:
+            kept += 1
             continue
+        if weight.device.type == 'meta':
+            # A structure-only (dummy) model has no storage to move.
+            continue
+        if weight.dim() != 2:
+            # Already flattened by a partitioner (e.g. DeepSpeed zero.Init).
+            logger.warning('Skipping PLE host offload: the n-gram table was flattened by the partitioner.')
+            continue
+        if weight.requires_grad:
+            weight.requires_grad_(False)
+            logger.warning('NGRAM_EMBEDDING_CPU_OFFLOAD: the PLE n-gram table is offloaded to host CPU '
+                           'and frozen, so it will not be trained.')
+        if weight.device.type != 'cpu':
+            ngram_mod.to('cpu')
         ple.ple_embedding.ngram_embedding = _HostEmbeddingProxy(ngram_mod)
         pinned += 1
 
     if pinned:
-        logger.info('Pinned Qwen4Exp PLE n-gram embedding(s) on host CPU and excluded them from FSDP/LoRA.')
+        logger.info('Pinned Qwen4Exp PLE n-gram embedding(s) on host CPU and excluded them from the '
+                    'optimizer/sharding.')
+    if kept:
+        logger.info('NGRAM_EMBEDDING_CPU_OFFLOAD is disabled: the PLE n-gram table stays on the accelerator.')
 
 
 def _patch_qwen4_exp_qsa_indexer_no_grad() -> None:
     """QSA indexer is not trained by the causal-LM loss; avoid autograd on its Python-loop forward."""
-    try:
-        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
-    except ImportError:
-        return
-    if getattr(Qwen4ExpTextQSAIndexer.forward, '_ms_swift_no_grad_patched', False):
-        return
-    forward = torch.no_grad()(Qwen4ExpTextQSAIndexer.forward)
-    forward._ms_swift_no_grad_patched = True
-    Qwen4ExpTextQSAIndexer.forward = forward
+    # Modular expansion gives each model type its own class, so patch every family member.
+    class_specs = (
+        ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextQSAIndexer'),
+        ('transformers.models.qwen4_moe.modeling_qwen4_moe', 'Qwen4MoeTextQSAIndexer'),
+    )
+    for module_name, class_name in class_specs:
+        try:
+            indexer_cls = getattr(import_module(module_name), class_name)
+        except (ImportError, AttributeError):
+            continue
+        if getattr(indexer_cls.forward, '_ms_swift_no_grad_patched', False):
+            continue
+        forward = torch.no_grad()(indexer_cls.forward)
+        forward._ms_swift_no_grad_patched = True
+        indexer_cls.forward = forward
 
 
 def _patch_qwen4_exp_fsdp2_loading(model_cls) -> None:
@@ -1994,14 +2172,40 @@ def _patch_qwen4_exp_ple_input_ids(model) -> None:
 class Qwen4ExpLoader(Qwen3VLLoader):
 
     def get_model(self, model_dir: str, config, processor, model_kwargs) -> PreTrainedModel:
-        import torch.distributed as dist
         from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
 
         self.auto_model_cls = self.auto_model_cls or Qwen4ExpForConditionalGeneration
+        _disable_cudnn_sdpa_for_head_dim_256(config)
         fsdp2 = (os.environ.get('ACCELERATE_USE_FSDP', '').lower() == 'true' and os.environ.get('FSDP_VERSION') == '2')
         if not fsdp2:
+            ple_device_map = None
+            dev_map = model_kwargs.get('device_map')
+            # On a 96 GiB card the table alone would OOM the load, so place it on CPU before the
+            # weights are read. 'auto' means model parallelism; leave that placement alone.
+            if (not self.return_dummy_model and _parse_qwen4_exp_ple_cpu_offload() and isinstance(dev_map, str)
+                    and dev_map.split(':')[0] in {'cuda', 'npu', 'musa', 'mps', 'xpu'}
+                    and getattr(config, 'text_config', config).ple_layer_ids):
+                from accelerate import init_empty_weights
+                from accelerate.hooks import remove_hook_from_module
+
+                with init_empty_weights():
+                    ple_device_map = _build_qwen4_exp_ple_offload_device_map(self.auto_model_cls(config), dev_map)
+            elif (dev_map == 'auto' and _parse_qwen4_exp_ple_cpu_offload()
+                  and getattr(config, 'text_config', config).ple_layer_ids):
+                logger.info("device_map='auto' (model parallelism): PLE placement is left to accelerate.")
+
+            if ple_device_map is not None:
+                model_kwargs = dict(model_kwargs, device_map=ple_device_map)
+                _patch_qwen4_exp_qsa_indexer_no_grad()
             model = Qwen2VLLoader.get_model(self, model_dir, config, processor, model_kwargs)
             _patch_qwen4_exp_ple_input_ids(model)
+            if ple_device_map is not None:
+                # Dropping `hf_device_map` is load-bearing for full fine-tuning: Trainer then runs
+                # `model.to(device)` and moves the table back to the accelerator.
+                remove_hook_from_module(model, recurse=True)
+                if hasattr(model, 'hf_device_map'):
+                    delattr(model, 'hf_device_map')
+                logger.info(f'Loaded the Qwen4 PLE n-gram table on CPU and the rest on {dev_map}.')
             return model
         from ..fsdp import apply_patch as apply_fsdp_patch
 
@@ -2016,16 +2220,7 @@ class Qwen4ExpLoader(Qwen3VLLoader):
         # Keep the regular Transformers loading/initialization path on every rank.
         model = Qwen2VLLoader.get_model(self, model_dir, config, processor, model_kwargs)
         _patch_qwen4_exp_ple_input_ids(model)
-        _, local_rank, world_size, _ = get_dist_setting()
-        if is_dist() and world_size > 1:
-            # Frozen PLE is later excluded from FSDP, so every rank must retain
-            # the real table rather than Transformers' non-main-rank placeholders.
-            cache_path = _qwen4_exp_ple_ngram_cache_path(model_dir)
-            if local_rank == 0:
-                _export_qwen4_exp_ple_ngram_cache(model, cache_path, model_dir)
-            dist.barrier()
-            _load_qwen4_exp_ple_ngram_from_cache(model, cache_path, model_dir)
-
+        _sync_qwen4_exp_ple_ngram_cache(model, model_dir)
         # The tuner decides which parameters are trainable after loading. Only
         # then can frozen PLE tables be excluded from FSDP without changing full FT.
         return model
@@ -2043,6 +2238,31 @@ register_model(
         model_arch=ModelArch.qwen2_vl,
         architectures=['Qwen4ExpForConditionalGeneration'],
         requires=['transformers>=5.16.0', 'qwen_vl_utils>=0.0.14', 'decord'],
+        tags=['vision', 'video']))
+
+
+class Qwen4MoeLoader(Qwen4ExpLoader):
+
+    def get_model(self, model_dir: str, config, processor, model_kwargs) -> PreTrainedModel:
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForConditionalGeneration
+
+        self.auto_model_cls = self.auto_model_cls or Qwen4MoeForConditionalGeneration
+        return super().get_model(model_dir, config, processor, model_kwargs)
+
+
+register_model(
+    ModelMeta(
+        MLLMModelType.qwen4_moe, [
+            ModelGroup([
+                Model('Qwen/Qwen4-35B-A3B', 'Qwen/Qwen4-35B-A3B'),
+                Model('Qwen/Qwen4-35B-A3B-FP8', 'Qwen/Qwen4-35B-A3B-FP8'),
+            ], TemplateType.qwen4_moe),
+        ],
+        Qwen4MoeLoader,
+        model_arch=ModelArch.qwen2_vl,
+        architectures=['Qwen4MoeForConditionalGeneration'],
+        additional_saved_files=['qwen4_detector.py', 'tokenizer-compat', 'video_preprocessor_config.json'],
+        requires=['transformers>=5.26.0', 'qwen_vl_utils>=0.0.14', 'decord', 'tiktoken', 'xgrammar'],
         tags=['vision', 'video']))
 
 
@@ -2091,6 +2311,7 @@ class Qwen3_5EmbLoader(Qwen3_5Loader):
         self.auto_model_cls = self.auto_model_cls or Qwen3_5ForConditionalGeneration
 
         _patch_qwen3_5_linear_attention_sequence_parallel()
+        _disable_cudnn_sdpa_for_head_dim_256(config)
 
         keep_in_fp32_modules = _get_qwen3_5_keep_in_fp32_modules(model_dir, config, model_kwargs)
         with _patch_qwen3_5_keep_in_fp32_modules(Qwen3_5PreTrainedModel, keep_in_fp32_modules):
@@ -2246,7 +2467,7 @@ class Qwen2_5OmniLoader(ModelLoader):
         use_submodel_func(base_model, 'thinker')
         base_model.config.keys_to_ignore_at_inference += ['hidden_states', 'attention_mask']
         base_model.config.talker_config.pad_token_id = None
-        patch_get_input_embeddings(base_model.thinker.visual, 'patch_embed')
+        patch_get_input_embeddings(get_nested_submodule(base_model.thinker, 'visual'), 'patch_embed')
         return model
 
     def get_processor(self, model_dir: str, config: PretrainedConfig) -> Processor:
@@ -2277,11 +2498,21 @@ register_model(
     ))
 
 
+def _get_qwen3_omni_output_cls():
+    try:
+        from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeThinkerCausalLMOutputWithPast
+    except ImportError:
+        # transformers>=5.23 drops rope_deltas from ModelOutput (huggingface/transformers#50153).
+        from transformers.modeling_outputs import MoeCausalLMOutputWithPast
+        return MoeCausalLMOutputWithPast
+    return Qwen3OmniMoeThinkerCausalLMOutputWithPast
+
+
 def _compat_qwen3_omni_mixed_data(model, processor):
     if hasattr(model, 'origin_forward'):
         return
-    from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (Qwen3OmniMoeThinkerCausalLMOutputWithPast,
-                                                                            can_return_tuple, load_balancing_loss_func)
+    from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import can_return_tuple, load_balancing_loss_func
+    output_cls = _get_qwen3_omni_output_cls()
 
     @can_return_tuple
     def forward(
@@ -2297,6 +2528,7 @@ def _compat_qwen3_omni_mixed_data(model, processor):
         audio_feature_lengths=None,
         position_ids=None,
         past_key_values=None,
+        cache=None,
         inputs_embeds=None,
         rope_deltas=None,
         labels=None,
@@ -2306,9 +2538,12 @@ def _compat_qwen3_omni_mixed_data(model, processor):
         cache_position=None,
         video_second_per_grid=None,
         **kwargs,
-    ) -> Union[tuple, Qwen3OmniMoeThinkerCausalLMOutputWithPast]:
+    ) -> Union[tuple, output_cls]:
+        # transformers>=5.24 renames `past_key_values` to `cache` (huggingface/transformers#50585).
+        if past_key_values is None:
+            past_key_values = cache
         if not is_deepspeed_enabled():
-            return self.origin_forward(
+            origin_kwargs = dict(
                 input_ids=input_ids,
                 input_features=input_features,
                 pixel_values=pixel_values,
@@ -2321,7 +2556,6 @@ def _compat_qwen3_omni_mixed_data(model, processor):
                 position_ids=position_ids,
                 past_key_values=past_key_values,
                 inputs_embeds=inputs_embeds,
-                rope_deltas=rope_deltas,
                 labels=labels,
                 use_cache=use_cache,
                 output_router_logits=output_router_logits,
@@ -2330,6 +2564,9 @@ def _compat_qwen3_omni_mixed_data(model, processor):
                 video_second_per_grid=video_second_per_grid,
                 **kwargs,
             )
+            if origin_accepts_rope_deltas:
+                origin_kwargs['rope_deltas'] = rope_deltas
+            return self.origin_forward(**origin_kwargs)
         output_router_logits = (
             output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits)
 
@@ -2338,7 +2575,8 @@ def _compat_qwen3_omni_mixed_data(model, processor):
             video_grid_thw)
 
         if input_features is None:
-            input_features = input_ids.new_zeros([1, 128, 128], dtype=self.audio_tower.dtype)
+            audio_tower = get_nested_submodule(self, 'audio_tower')
+            input_features = input_ids.new_zeros([1, 128, 128], dtype=audio_tower.dtype)
             feature_attention_mask = input_ids.new_ones([1, 128], dtype=torch.bool)
             audio_res = self.get_audio_features(input_features, feature_attention_mask)
             if hasattr(audio_res, 'last_hidden_state'):
@@ -2362,8 +2600,9 @@ def _compat_qwen3_omni_mixed_data(model, processor):
             audio_feature_lengths = None
 
         if attention_mask is not None and position_ids is None:
+            rope_deltas = getattr(self, 'rope_deltas', None)
             if (cache_position is None or (cache_position is not None and cache_position[0] == 0)
-                    or self.rope_deltas is None):
+                    or rope_deltas is None):
                 delta0 = (1 - attention_mask).sum(dim=-1).unsqueeze(1)
                 position_ids, rope_deltas = self.get_rope_index(
                     input_ids,
@@ -2378,13 +2617,13 @@ def _compat_qwen3_omni_mixed_data(model, processor):
                 self.rope_deltas = rope_deltas
             else:
                 batch_size, seq_length = input_ids.shape
-                delta = cache_position[0] + self.rope_deltas if cache_position is not None else 0
+                delta = cache_position[0] + rope_deltas if cache_position is not None else 0
                 position_ids = torch.arange(seq_length, device=input_ids.device)
                 position_ids = position_ids.view(1, -1).expand(batch_size, -1)
                 position_ids = position_ids.add(delta)
                 position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
 
-        outputs = self.model(
+        model_kwargs = dict(
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_values=past_key_values,
@@ -2392,10 +2631,17 @@ def _compat_qwen3_omni_mixed_data(model, processor):
             use_cache=use_cache,
             output_router_logits=output_router_logits,
             cache_position=cache_position,
-            deepstack_visual_embeds=visual_embeds_multiscale,
-            visual_pos_masks=visual_pos_masks,
             **kwargs,
         )
+        # transformers>=5.23 nests the text model under `.language_model`. Its `ThinkerModel` would re-merge
+        # the (already merged) inputs_embeds and forward deepstack kwargs twice, so call the text model directly.
+        language_model = getattr(self.model, 'language_model', None)
+        if language_model is not None:
+            outputs = language_model(
+                deepstack_visual_embeds=visual_embeds_multiscale, visual_pos_masks=visual_pos_masks, **model_kwargs)
+        else:
+            outputs = self.model(
+                deepstack_visual_embeds=visual_embeds_multiscale, visual_pos_masks=visual_pos_masks, **model_kwargs)
 
         hidden_states = outputs[0]
         logits = self.lm_head(hidden_states)
@@ -2416,19 +2662,22 @@ def _compat_qwen3_omni_mixed_data(model, processor):
                 loss += self.config.text_config.router_aux_loss_coef * aux_loss.to(
                     loss.device)  # make sure to reside in the same device
 
-        return Qwen3OmniMoeThinkerCausalLMOutputWithPast(
+        output_kwargs = dict(
             loss=loss,
             logits=logits,
             aux_loss=aux_loss,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            past_key_values=outputs.past_key_values,
-            rope_deltas=self.rope_deltas,
+            **_output_cache_kwarg(output_cls, _get_output_cache(outputs)),
         )
+        if 'rope_deltas' in getattr(output_cls, '__dataclass_fields__', {}):
+            output_kwargs['rope_deltas'] = self.rope_deltas
+        return output_cls(**output_kwargs)
 
     model.origin_forward = model.forward
+    origin_accepts_rope_deltas = 'rope_deltas' in inspect.signature(model.origin_forward).parameters
     model.forward = MethodType(forward, model)
-    _patch_deepstack_process(model.model)
+    _patch_deepstack_process(getattr(model.model, 'language_model', model.model))
 
 
 class Qwen3OmniLoader(ModelLoader):
@@ -2455,8 +2704,8 @@ class Qwen3OmniLoader(ModelLoader):
         use_submodel_func(base_model, 'thinker')
         base_model.config.keys_to_ignore_at_inference += ['hidden_states', 'attention_mask']
         base_model.config.talker_config.pad_token_id = None
-        patch_get_input_embeddings(base_model.thinker.visual, 'patch_embed')
-        patch_get_input_embeddings(base_model.thinker.audio_tower, 'conv_out')
+        patch_get_input_embeddings(get_nested_submodule(base_model.thinker, 'visual'), 'patch_embed')
+        patch_get_input_embeddings(get_nested_submodule(base_model.thinker, 'audio_tower'), 'conv_out')
         return model
 
     def get_processor(self, model_dir: str, config: PretrainedConfig) -> Processor:
